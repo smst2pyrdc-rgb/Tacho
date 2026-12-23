@@ -84,7 +84,17 @@ body.paused .speed .val{opacity:.35}
 .stat .v{font-size:24px;font-weight:750;font-variant-numeric:tabular-nums}
 .stat .l{font-size:12px;color:var(--muted);margin-top:2px}
 .stat.big .v{font-size:30px}
-#liveMap{height:34vh;min-height:200px;border-radius:18px;overflow:hidden;margin:4px 0 12px;background:var(--card)}
+#liveMapWrap{position:relative;height:38vh;min-height:220px;border-radius:18px;overflow:hidden;margin:4px 0 12px;background:var(--card)}
+#liveMap{position:absolute;left:50%;top:50%;width:200px;height:200px;transform:translate(-50%,-50%) rotate(0deg);transition:transform .6s linear;background:var(--card)}
+.me-arrow{position:absolute;left:50%;top:50%;width:34px;height:34px;transform:translate(-50%,-50%);z-index:500;filter:drop-shadow(0 1px 3px rgba(0,0,0,.6));pointer-events:none}
+.me-arrow svg{width:100%;height:100%;fill:#ffc61a;stroke:#fff;stroke-width:1.5;stroke-linejoin:round}
+.compass{position:absolute;top:10px;left:10px;width:34px;height:34px;border-radius:50%;background:rgba(14,17,22,.85);display:flex;align-items:center;justify-content:center;z-index:500;transition:transform .6s linear;pointer-events:none}
+.compass span{font-size:13px;font-weight:800;color:var(--red)}
+.map-attr{position:absolute;right:6px;bottom:4px;font-size:9px;color:#ccc;z-index:500;pointer-events:none}
+.auto-badge{display:none;background:#4da3ff;color:#06121f;padding:4px 10px;border-radius:99px;font-size:13px;font-weight:800}
+body.autopaused .auto-badge{display:inline-block}
+body.autopaused .speed .val{opacity:.35}
+body.paused .auto-badge{display:none}
 .ctrl{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .btn{padding:17px;border-radius:16px;font-weight:800;font-size:17px;background:var(--card2);text-align:center}
 .btn.primary{background:var(--accent);color:#111}
@@ -156,6 +166,7 @@ canvas.profile{width:100%;height:150px;display:block}
       <div class="live-top">
         <div class="gps-pill"><span class="dot" id="gpsDot"></span><span id="gpsText">Suche GPS…</span></div>
         <span class="paused-badge">PAUSIERT</span>
+        <span class="auto-badge">AUTO-PAUSE</span>
       </div>
       <div class="speed"><div class="val" id="spd">0</div><div class="unit">km/h</div></div>
       <div class="duo">
@@ -175,7 +186,12 @@ canvas.profile{width:100%;height:150px;display:block}
         <button class="btn" id="pauseBtn">Pause</button>
         <button class="btn danger" id="stopBtn">Beenden</button>
       </div>
-      <div id="liveMap"></div>
+      <div id="liveMapWrap">
+        <div id="liveMap"></div>
+        <div class="me-arrow"><svg viewBox="0 0 24 24"><path d="M12 2l7 19-7-4-7 4z"/></svg></div>
+        <div class="compass" id="compass"><span>N</span></div>
+        <div class="map-attr">© OpenStreetMap</div>
+      </div>
     </div>
   </section>
 
@@ -285,6 +301,10 @@ function hav(a, b){ const R = 6371000, r = Math.PI/180;
   const x = Math.sin(dLa/2)**2 + Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dLo/2)**2;
   return 2*R*Math.asin(Math.sqrt(x)); }
 
+function bearing(a, b){ const r = Math.PI/180, dl = (b.lon-a.lon)*r;
+  const y = Math.sin(dl)*Math.cos(b.lat*r), x = Math.cos(a.lat*r)*Math.sin(b.lat*r) - Math.sin(a.lat*r)*Math.cos(b.lat*r)*Math.cos(dl);
+  return (Math.atan2(y, x)/r + 360) % 360; }
+
 /* ---------- Storage ---------- */
 function loadRides(){ try { return JSON.parse(localStorage.getItem(KEY) || '[]'); } catch(e){ return []; } }
 function saveRides(r){ try { localStorage.setItem(KEY, JSON.stringify(r)); return true; }
@@ -305,7 +325,8 @@ const sinceStr = () => new Date(odo.since).toLocaleDateString('de-DE',{day:'2-di
 /* ---------- Maps ---------- */
 function makeMap(el, interactive=true){
   if (!window.L) { document.getElementById(el).style.display = 'none'; return null; }
-  const m = L.map(el, {zoomControl:false, attributionControl:true, dragging:interactive, scrollWheelZoom:interactive});
+  const m = L.map(el, {zoomControl:false, attributionControl:interactive, dragging:interactive, scrollWheelZoom:interactive,
+                       touchZoom:interactive, doubleClickZoom:interactive, boxZoom:interactive, keyboard:interactive});
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap'}).addTo(m);
   return m;
 }
@@ -342,7 +363,8 @@ let ride = null, liveMap = null, livePoly = null, liveMarker = null, tick = null
 
 function newRide(){
   return {start: Date.now(), status:'running', dist:0, moving:0, max:0, gain:0, loss:0,
-          pts:[], prev:null, lastFixT:null, spdBuf:[], altS:null, altRef:null, curSpd:0, curAlt:null};
+          pts:[], prev:null, lastFixT:null, spdBuf:[], altS:null, altRef:null, curSpd:0, curAlt:null,
+          auto:false, lastMoveT:Date.now(), hdRef:null};
 }
 
 function onPos(p){
@@ -357,22 +379,33 @@ function onPos(p){
   ride.lastFixT = t;
 
   let spd = (typeof c.speed === 'number' && !isNaN(c.speed) && c.speed >= 0) ? c.speed : null;
+  if (spd === null) spd = (ride.lastPt && dtFix > 0) ? hav(ride.lastPt, pt)/dtFix : 0;
+  ride.lastPt = pt;
+  let d = 0;
   if (ride.prev){
-    const d = hav(ride.prev, pt), dt = (t - ride.prev.t)/1000;
+    d = hav(ride.prev, pt); const dt = (t - ride.prev.t)/1000;
     if (dt <= 0) return;
-    if (spd === null) spd = d/dt;
     if (d/dt > 25) return;                           // Sprung > 90 km/h = GPS-Fehler
-    if (spd > 0.8 || d > Math.max(5, c.accuracy)){
-      ride.dist += d; ride.prev = pt;
-    }
-  } else { ride.prev = pt; spd = spd || 0; }
+  } else { ride.prev = pt; }
+
+  // Auto-Pause sofort beenden, sobald wieder gefahren wird
+  if (ride.auto && spd > 1.2){ ride.auto = false; ride.spdBuf = []; setAutoUi(); }
+  if (!ride.auto && d > 0 && (spd > 0.8 || d > Math.max(5, c.accuracy))){ ride.dist += d; ride.prev = pt; }
 
   // Geschwindigkeit glätten
   ride.spdBuf.push(spd); if (ride.spdBuf.length > 3) ride.spdBuf.shift();
   let s = ride.spdBuf.reduce((a,b)=>a+b,0) / ride.spdBuf.length;
-  if (s < 0.8) s = 0;
+  if (s < 0.8 || ride.auto) s = 0;
   ride.curSpd = s;
-  if (s > 1 && dtFix > 0) ride.moving += Math.min(dtFix, 5);
+  if (!ride.auto && spd > 0.8){ ride.lastMoveT = Date.now(); if (dtFix > 0) ride.moving += Math.min(dtFix, 5); }
+
+  // Fahrtrichtung für die mitdrehende Karte
+  if (spd > 1.5){
+    let hd = (typeof c.heading === 'number' && !isNaN(c.heading)) ? c.heading : null;
+    if (hd === null && ride.hdRef && hav(ride.hdRef, pt) >= 8) hd = bearing(ride.hdRef, pt);
+    if (hd !== null || !ride.hdRef) ride.hdRef = pt;
+    if (hd !== null) setHeading(hd);
+  }
   if (s*3.6 > ride.max && s*3.6 < 90) ride.max = s*3.6;
 
   // Höhe glätten + Hysterese
@@ -393,10 +426,36 @@ function onPos(p){
                    ride.altS === null ? null : Math.round(ride.altS*10)/10, Math.round(s*36)/10]);
     if (livePoly){ livePoly.addLatLng([pt.lat, pt.lon]); }
   }
-  if (liveMarker){ liveMarker.setLatLng([pt.lat, pt.lon]); liveMap.panTo([pt.lat, pt.lon], {animate:true}); }
-  else if (liveMap){ liveMarker = L.circleMarker([pt.lat, pt.lon], {radius:8, color:'#fff', weight:3, fillColor:'#ffc61a', fillOpacity:1}).addTo(liveMap); liveMap.setView([pt.lat, pt.lon], 16); }
+  if (liveMap){
+    if (!liveCentered){ liveMap.setView([pt.lat, pt.lon], 17, {animate:false}); liveCentered = true; }
+    else liveMap.panTo([pt.lat, pt.lon], {animate:true, duration:0.8});
+  }
+  checkAutoPause();
   render();
 }
+
+function setAutoUi(){ document.body.classList.toggle('autopaused', !!(ride && ride.auto && ride.status === 'running')); }
+function checkAutoPause(){
+  if (!ride || ride.status !== 'running' || ride.auto) return;
+  if (ride.curSpd === 0 && Date.now() - (ride.lastMoveT || ride.start) >= 3000){ ride.auto = true; setAutoUi(); }
+}
+
+let mapRot = 0, liveCentered = false;
+function applyRot(){
+  $('#liveMap').style.transform = `translate(-50%,-50%) rotate(${mapRot}deg)`;
+  $('#compass').style.transform = `rotate(${mapRot}deg)`;
+}
+function setHeading(h){
+  const delta = ((-h - mapRot) % 360 + 540) % 360 - 180;   // kürzeste Drehung
+  if (Math.abs(delta) < 4) return;
+  mapRot += delta; applyRot();
+}
+function sizeLiveMap(){
+  const w = $('#liveMapWrap'), dia = Math.ceil(Math.hypot(w.clientWidth, w.clientHeight)) + 4;
+  $('#liveMap').style.width = dia + 'px'; $('#liveMap').style.height = dia + 'px';
+  if (liveMap) liveMap.invalidateSize();
+}
+window.addEventListener('resize', () => { if (ride) sizeLiveMap(); });
 
 function render(){
   if (!ride) return;
@@ -430,16 +489,19 @@ function enterRideUi(){
   $('#pauseBtn').textContent = ride.status === 'paused' ? 'Weiter' : 'Pause';
   showView('ride');
   setTimeout(() => {
-    if (!liveMap){ liveMap = makeMap('liveMap'); }
+    sizeLiveMap();
+    if (!liveMap){ liveMap = makeMap('liveMap', false); }
     if (!liveMap) return;
     liveMap.invalidateSize();
+    liveCentered = ride.pts.length > 0;
     if (livePoly) livePoly.remove();
     livePoly = L.polyline(ride.pts.map(p => [p[0], p[1]]), {color:'#ffc61a', weight:5}).addTo(liveMap);
-    if (ride.pts.length){ const l = ride.pts[ride.pts.length-1]; liveMap.setView([l[0], l[1]], 16); }
+    if (ride.pts.length){ const l = ride.pts[ride.pts.length-1]; liveMap.setView([l[0], l[1]], 17); }
     else liveMap.setView([51.16, 10.45], 5);
   }, 50);
   clearInterval(tick);
-  tick = setInterval(() => { gpsUi(); render(); }, 1000);
+  tick = setInterval(() => { gpsUi(); checkAutoPause(); render(); }, 1000);
+  setAutoUi();
   render();
 }
 
@@ -447,6 +509,7 @@ function startRide(){
   if (!startGps()) return;
   ride = newRide();
   if (liveMarker){ liveMarker.remove(); liveMarker = null; }
+  mapRot = 0; applyRot();
   lockScreen();
   enterRideUi();
   persistCurrent();
@@ -455,7 +518,8 @@ function startRide(){
 function togglePause(){
   if (!ride) return;
   if (ride.status === 'running'){ ride.status = 'paused'; ride.curSpd = 0; }
-  else { ride.status = 'running'; ride.prev = null; ride.lastFixT = null; ride.spdBuf = []; startGps(); }
+  else { ride.status = 'running'; ride.prev = null; ride.lastPt = null; ride.lastFixT = null; ride.spdBuf = []; ride.auto = false; ride.lastMoveT = Date.now(); startGps(); }
+  setAutoUi();
   document.body.classList.toggle('paused', ride.status === 'paused');
   $('#pauseBtn').textContent = ride.status === 'paused' ? 'Weiter' : 'Pause';
   render(); persistCurrent();
@@ -491,7 +555,7 @@ function finishRide(save){
   try { wakeLock && wakeLock.release(); } catch(e){}
   wakeLock = null;
   if (liveMarker){ liveMarker.remove(); liveMarker = null; }
-  document.body.classList.remove('riding', 'paused');
+  document.body.classList.remove('riding', 'paused', 'autopaused');
   refreshAll();
   if (save) showView('tours');
 }
@@ -728,7 +792,7 @@ $('#saveDiscard').onclick = () => { if (confirm('Fahrt wirklich verwerfen?')) fi
   if (!c || !c.start) return;
   $('#resumeSummary').textContent = `Gestartet ${dateStr(c.start)}, ${timeStr(c.start)} Uhr · ${km(c.dist)} km`;
   $('#resumeModal').classList.add('open');
-  $('#resumeYes').onclick = () => { $('#resumeModal').classList.remove('open'); ride = c; ride.status = 'paused'; ride.prev = null; ride.lastFixT = null; ride.spdBuf = []; startGps(); lockScreen(); enterRideUi(); };
+  $('#resumeYes').onclick = () => { $('#resumeModal').classList.remove('open'); ride = c; ride.status = 'paused'; ride.prev = null; ride.lastPt = null; ride.lastFixT = null; ride.spdBuf = []; ride.auto = false; ride.lastMoveT = Date.now(); startGps(); lockScreen(); enterRideUi(); };
   $('#resumeSave').onclick = () => { $('#resumeModal').classList.remove('open'); ride = c; $('#saveName').value = defaultName(c.start); finishRide(true); };
   $('#resumeNo').onclick = () => { if (confirm('Fahrt wirklich verwerfen?')){ $('#resumeModal').classList.remove('open'); localStorage.removeItem(CUR); } };
 })();
